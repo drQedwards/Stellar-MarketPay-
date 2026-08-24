@@ -3,7 +3,7 @@
 /**
  * backend/tests/csrf.test.js
  *
- * CSRF protection tests for issue #451.
+ * CSRF protection tests for issue #451 (and the shared harness for #1083).
  *
  * Verifies the double-submit cookie pattern enforced by
  * `backend/src/middleware/csrf.js`:
@@ -20,41 +20,36 @@
 
 const request = require("supertest");
 const app = require("../src/server");
-
-const CSRF_HEADER = "x-csrf-token";
-const CSRF_COOKIE = "csrf-token";
-
-function getCookie(res, name) {
-  return (res.headers["set-cookie"] || [])
-    .find((c) => c.startsWith(`${name}=`))
-    ?.split(";")[0];
-}
-
-async function fetchCsrfToken() {
-  const res = await request(app).get("/api/auth/csrf-token");
-  expect(res.status).toBe(200);
-  expect(typeof res.body.csrfToken).toBe("string");
-  expect(res.body.csrfToken.length).toBeGreaterThan(0);
-
-  const cookie = getCookie(res, CSRF_COOKIE);
-  expect(cookie).toBeTruthy();
-  // Not HttpOnly so the JS Axios interceptor can read or echo the token
-  expect(cookie).not.toContain("HttpOnly");
-  // Strict same-site so cross-origin requests can't reuse the cookie
-  expect(cookie).toContain("SameSite=Strict");
-
-  return { token: res.body.csrfToken, cookie };
-}
+const {
+  CSRF_HEADER_NAME,
+  CSRF_COOKIE_NAME,
+  fetchCsrf,
+  getCookie,
+} = require("../src/testUtils/csrfHelper");
 
 describe("CSRF protection (#451)", () => {
   describe("GET /api/auth/csrf-token", () => {
     it("returns 200 with a token and sets the csrf-token cookie", async () => {
-      await fetchCsrfToken();
+      const { token, cookie, res } = await fetchCsrf(app);
+      expect(token.length).toBeGreaterThan(0);
+      expect(cookie).toBeTruthy();
+      // Not HttpOnly so the JS Axios interceptor can read or echo the token
+      expect(
+        (res.headers["set-cookie"] || []).find((c) =>
+          c.startsWith(`${CSRF_COOKIE_NAME}=`),
+        ),
+      ).not.toContain("HttpOnly");
+      // Strict same-site so cross-origin requests can't reuse the cookie
+      expect(
+        (res.headers["set-cookie"] || []).find((c) =>
+          c.startsWith(`${CSRF_COOKIE_NAME}=`),
+        ),
+      ).toContain("SameSite=Strict");
     });
 
     it("can be called repeatedly and each response is independently usable", async () => {
-      const a = await fetchCsrfToken();
-      const b = await fetchCsrfToken();
+      const a = await fetchCsrf(app);
+      const b = await fetchCsrf(app);
       // Tokens differ — each call mints a fresh one
       expect(a.token).not.toBe(b.token);
     });
@@ -88,18 +83,18 @@ describe("CSRF protection (#451)", () => {
     });
 
     it("returns 403 when header and cookie do not match", async () => {
-      const { cookie } = await fetchCsrfToken();
+      const { cookie } = await fetchCsrf(app);
       const res = await request(app)
         .post("/api/jobs/drafts")
         .set("Cookie", cookie)
-        .set(CSRF_HEADER, "deliberately-wrong-token")
+        .set(CSRF_HEADER_NAME, "deliberately-wrong-token")
         .send({ title: "x" });
       expect(res.status).toBe(403);
       expect(res.body).toHaveProperty("error");
     });
 
     it("returns 403 when only the cookie is present (header missing)", async () => {
-      const { cookie } = await fetchCsrfToken();
+      const { cookie } = await fetchCsrf(app);
       const res = await request(app)
         .post("/api/jobs/drafts")
         .set("Cookie", cookie)
@@ -109,10 +104,10 @@ describe("CSRF protection (#451)", () => {
     });
 
     it("returns 403 when only the header is present (cookie missing)", async () => {
-      const { token } = await fetchCsrfToken();
+      const { token } = await fetchCsrf(app);
       const res = await request(app)
         .post("/api/jobs/drafts")
-        .set(CSRF_HEADER, token)
+        .set(CSRF_HEADER_NAME, token)
         .send({ title: "x" });
       expect(res.status).toBe(403);
       expect(res.body).toHaveProperty("error");
@@ -121,11 +116,11 @@ describe("CSRF protection (#451)", () => {
 
   describe("valid CSRF tokens", () => {
     it("passes the CSRF check on POST /api/jobs/drafts (then fails JWT as expected)", async () => {
-      const { token, cookie } = await fetchCsrfToken();
+      const { token, cookie } = await fetchCsrf(app);
       const res = await request(app)
         .post("/api/jobs/drafts")
         .set("Cookie", cookie)
-        .set(CSRF_HEADER, token)
+        .set(CSRF_HEADER_NAME, token)
         .send({ title: "x" });
 
       // 401 means CSRF passed and we hit the JWT auth layer.

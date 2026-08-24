@@ -1,6 +1,7 @@
 "use strict";
 
 const request = require("supertest");
+const { fetchCsrf } = require("../testUtils/csrfHelper");
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -71,19 +72,24 @@ describe("POST /api/ai/score-job", () => {
     jest.clearAllMocks();
   });
 
-  it("returns 400 when description is missing", async () => {
-    const res = await request(app)
+  async function postScoreJob(body) {
+    const { token, cookie } = await fetchCsrf(app);
+    return request(app)
       .post("/api/ai/score-job")
-      .send({});
+      .set("Cookie", cookie)
+      .set("x-csrf-token", token)
+      .send(body);
+  }
+
+  it("returns 400 when description is missing", async () => {
+    const res = await postScoreJob({});
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("Job description required");
   });
 
   it("returns 400 when description is empty string", async () => {
-    const res = await request(app)
-      .post("/api/ai/score-job")
-      .send({ description: "   " });
+    const res = await postScoreJob({ description: "   " });
 
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("Job description required");
@@ -110,9 +116,10 @@ describe("POST /api/ai/score-job", () => {
       }),
     });
 
-    const res = await request(app)
-      .post("/api/ai/score-job")
-      .send({ description: "Build a Soroban smart contract for escrow with milestone-based payments" });
+    const res = await postScoreJob({
+      description:
+        "Build a Soroban smart contract for escrow with milestone-based payments",
+    });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
@@ -126,9 +133,9 @@ describe("POST /api/ai/score-job", () => {
   it("falls back to default score when fetch throws a network error", async () => {
     global.fetch = jest.fn().mockRejectedValue(new Error("ECONNREFUSED"));
 
-    const res = await request(app)
-      .post("/api/ai/score-job")
-      .send({ description: "We need a website built with React and Node.js" });
+    const res = await postScoreJob({
+      description: "We need a website built with React and Node.js",
+    });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
@@ -150,9 +157,9 @@ describe("POST /api/ai/score-job", () => {
       text: jest.fn().mockResolvedValue("Internal Server Error"),
     });
 
-    const res = await request(app)
-      .post("/api/ai/score-job")
-      .send({ description: "We need a website built with React and Node.js" });
+    const res = await postScoreJob({
+      description: "We need a website built with React and Node.js",
+    });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
@@ -163,16 +170,22 @@ describe("POST /api/ai/score-job", () => {
     global.fetch = jest.fn().mockResolvedValue({
       ok: true,
       json: jest.fn().mockResolvedValue({
-        content: [{ text: "Sure, here's my analysis: this is a great job description!" }],
+        content: [
+          {
+            text: "Sure, here's my analysis: this is a great job description!",
+          },
+        ],
       }),
     });
 
-    const res = await request(app)
-      .post("/api/ai/score-job")
-      .send({ description: "Build a Soroban DEX with AMM functionality and integrated wallet" });
+    const res = await postScoreJob({
+      description:
+        "Build a Soroban DEX with AMM functionality and integrated wallet",
+    });
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.data.score).toBe(65); // Fallback score when JSON parsing fails (analysis.score is 65)
+    // Fallback score when JSON parsing fails (analysis.score is 65)
+    expect(res.body.data.score).toBe(65);
   });
 });
