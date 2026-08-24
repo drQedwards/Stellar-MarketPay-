@@ -59,6 +59,7 @@ jest.mock("@stellar/stellar-sdk", () => {
 
 const request = require("supertest");
 const jwt = require("jsonwebtoken");
+const { fetchCsrf, getCookie } = require("../testUtils/csrfHelper");
 
 const app = require("../server");
 
@@ -67,22 +68,9 @@ const WRONG_KEYPAIR = Keypair.random();
 const CHALLENGE_XDR = "AAAAAFakeChallengeTransactionXDRBase64Encoded==";
 const SIGNED_XDR = "AAAAAFakeSignedChallengeTransactionXDRBase64==";
 
-function getCookie(res, name) {
-  return (res.headers["set-cookie"] || [])
-    .find((cookie) => cookie.startsWith(`${name}=`))
-    ?.split(";")[0];
-}
-
-/**
- * Fetch a real CSRF token + its cookie pair so we exercise the same
- * round-trip that the frontend performs.
- */
+/** @returns {Promise<{ token: string, cookie: string }> } */
 async function fetchCsrfContext() {
-  const res = await request(app).get("/api/auth/csrf-token");
-  expect(res.status).toBe(200);
-  expect(typeof res.body.csrfToken).toBe("string");
-  const cookie = getCookie(res, "csrf-token");
-  return { token: res.body.csrfToken, cookie };
+  return fetchCsrf(app);
 }
 
 describe("SEP-10 Authentication Flow", () => {
@@ -237,7 +225,6 @@ describe("SEP-10 Authentication Flow", () => {
     });
 
     it("rejects mainnet challenge used for testnet account", async () => {
-      // Simulate a network/passphrase mismatch during verification
       Utils.verifyChallengeTx.mockImplementation(() => {
         throw new Error("Invalid network passphrase");
       });
@@ -251,7 +238,6 @@ describe("SEP-10 Authentication Flow", () => {
     });
 
     it("rejects replayed challenge (nonce reuse)", async () => {
-      // First login succeeds
       Utils.verifyChallengeTx.mockReturnValue(TEST_KEYPAIR.publicKey());
 
       const first = await request(app)
@@ -259,7 +245,6 @@ describe("SEP-10 Authentication Flow", () => {
         .send({ transaction: SIGNED_XDR });
       expect(first.status).toBe(200);
 
-      // Subsequent attempt with same transaction/nonce is rejected
       Utils.verifyChallengeTx.mockImplementation(() => {
         throw new Error("Nonce already used");
       });
@@ -298,20 +283,17 @@ describe("SEP-10 Authentication Flow", () => {
     });
 
     it("expired JWT: returns 401 on protected endpoint", async () => {
-      // CSRF-protected mutations still require a token even from an expired JWT.
       const csrf = await fetchCsrfContext();
-      // Create a short-lived token and let it expire
       const shortLived = jwt.sign({ publicKey: TEST_KEYPAIR.publicKey() }, process.env.JWT_SECRET, {
         expiresIn: "1s",
       });
-      // Wait for expiration
       await new Promise((r) => setTimeout(r, 1100));
 
       const res = await request(app)
         .post("/api/disputes/job-123/evidence")
         .set("Authorization", `Bearer ${shortLived}`)
-        .set("Cookie", "XSRF-TOKEN=test-csrf-token")
-        .set("X-XSRF-Token", "test-csrf-token");
+        .set("Cookie", csrf.cookie)
+        .set("X-CSRF-Token", csrf.token);
 
       expect(res.status).toBe(401);
       expect(res.body.error).toContain("Invalid or expired token");
@@ -328,19 +310,16 @@ describe("SEP-10 Authentication Flow", () => {
 
       expect(res.status).toBe(200);
 
-      // HttpOnly token + refresh cookies
-      const tokenCookie = res.headers["set-cookie"].find(c => c.startsWith("token="));
+      const tokenCookie = res.headers["set-cookie"].find((c) => c.startsWith("token="));
       expect(tokenCookie).toBeTruthy();
       expect(tokenCookie).toContain("HttpOnly");
       expect(tokenCookie).toContain("SameSite=Strict");
 
-      const refreshCookie = res.headers["set-cookie"].find(c => c.startsWith("refreshToken="));
+      const refreshCookie = res.headers["set-cookie"].find((c) => c.startsWith("refreshToken="));
       expect(refreshCookie).toBeTruthy();
       expect(refreshCookie).toContain("HttpOnly");
 
-      // /api/auth itself does NOT set a CSRF cookie — that's /api/auth/csrf-token's job
-      // so we don't surprise clients with stale pre-login CSRF state.
-      const csrfOnLogin = res.headers["set-cookie"].find(c => c.startsWith("csrf-token="));
+      const csrfOnLogin = res.headers["set-cookie"].find((c) => c.startsWith("csrf-token="));
       expect(csrfOnLogin).toBeUndefined();
     });
 
@@ -351,16 +330,14 @@ describe("SEP-10 Authentication Flow", () => {
       expect(typeof res.body.csrfToken).toBe("string");
       expect(res.body.csrfToken.length).toBeGreaterThan(8);
 
-      const cookie = res.headers["set-cookie"].find(c => c.startsWith("csrf-token="));
+      const cookie = res.headers["set-cookie"].find((c) => c.startsWith("csrf-token="));
       expect(cookie).toBeTruthy();
-      // XSRF cookie must be JS-readable so refresh-from-other-tab logic can echo it
       expect(cookie).not.toContain("HttpOnly");
       expect(cookie).toContain("SameSite=Strict");
     });
 
     it("rejects write requests with 403 when CSRF token is missing", async () => {
-      const res = await request(app)
-        .post("/api/disputes/job-123/evidence");
+      const res = await request(app).post("/api/disputes/job-123/evidence");
 
       expect(res.status).toBe(403);
       expect(res.body.error).toBeTruthy();
@@ -384,7 +361,6 @@ describe("SEP-10 Authentication Flow", () => {
         .set("Cookie", csrf.cookie)
         .set("X-CSRF-Token", csrf.token);
 
-      // 401 means CSRF passed and we reached the JWT auth layer.
       expect(res.status).toBe(401);
       expect(res.body.error).toMatch(/token/i);
     });
@@ -392,22 +368,17 @@ describe("SEP-10 Authentication Flow", () => {
     it("allows write requests with matching CSRF and valid JWT in cookie", async () => {
       Utils.verifyChallengeTx.mockReturnValue(TEST_KEYPAIR.publicKey());
 
-      // 1. Get a CSRF pair (same flow the frontend uses on first paint)
       const csrf = await fetchCsrfContext();
 
-      // 2. Log in to set the auth cookies (uses its own csrf cookie returned
-      //    in the response body).
       const loginRes = await request(app)
         .post("/api/auth")
         .send({ transaction: SIGNED_XDR });
 
       const authCookies = loginRes.headers["set-cookie"]
-        .map(c => c.split(";")[0])
+        .map((c) => c.split(";")[0])
         .join("; ");
-      // Preserve any CSRF cookies we already had on the jar before login.
       const mergedCookies = [csrf.cookie, authCookies].filter(Boolean).join("; ");
 
-      // 3. Perform protected action — must pass CSRF AND the JWT auth gate.
       const res = await request(app)
         .post("/api/jobs/drafts")
         .set("Cookie", mergedCookies)
@@ -432,11 +403,9 @@ describe("SEP-10 Authentication Flow", () => {
 
       expect(logoutRes.status).toBe(200);
 
-      // Verify cookies are cleared
-      const tokenCookie = logoutRes.headers["set-cookie"].find(c => c.startsWith("token="));
-      const xsrfCookie = logoutRes.headers["set-cookie"].find(c => c.startsWith("XSRF-TOKEN="));
-      
-      // Browsers accept either Max-Age=0 or Expires=epoch to clear a cookie
+      const tokenCookie = logoutRes.headers["set-cookie"].find((c) => c.startsWith("token="));
+      const xsrfCookie = logoutRes.headers["set-cookie"].find((c) => c.startsWith("XSRF-TOKEN="));
+
       expect(tokenCookie).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
       expect(xsrfCookie).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
     });
